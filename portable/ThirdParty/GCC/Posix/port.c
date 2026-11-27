@@ -111,6 +111,17 @@ static BaseType_t xSchedulerEnd = pdFALSE;
 static pthread_t hTimerTickThread;
 static bool xTimerTickThreadShouldRun;
 static uint64_t prvStartTimeNs;
+
+/* Tick catch-up. The timer thread publishes how many ticks are DUE since the
+ * scheduler started, measured on CLOCK_MONOTONIC; the tick handler delivers
+ * every due tick it has not delivered yet. A late wakeup, a coalesced
+ * SIGALRM, or a signal held off by a critical section therefore delays a
+ * tick but never loses it, so the tick count tracks host time under load.
+ * Delivered is touched only by the tick handler, which runs with signals
+ * blocked, one at a time. */
+static uint64_t ullTicksDue;
+static uint64_t ullTicksDelivered;
+#define portTICK_PERIOD_NS    ( ( uint64_t ) 1000000000ULL / ( uint64_t ) configTICK_RATE_HZ )
 static pthread_key_t xThreadKey = 0;
 /*-----------------------------------------------------------*/
 
@@ -452,13 +463,28 @@ static void * prvTimerTickHandler( void * arg )
 
     while( xTimerTickThreadShouldRun )
     {
+        uint64_t ullDue = ( prvGetTimeNs() - prvStartTimeNs ) / portTICK_PERIOD_NS;
+        struct timespec xNext;
+        uint64_t ullNextNs;
+
+        __atomic_store_n( &ullTicksDue, ullDue, __ATOMIC_RELEASE );
+
         /*
          * signal to the active task to cause tick handling or
          * preemption (if enabled)
          */
         Thread_t * thread = prvGetThreadFromTask( xTaskGetCurrentTaskHandle() );
         pthread_kill( thread->pthread, SIGALRM );
-        usleep( portTICK_RATE_MICROSECONDS );
+
+        /* Sleep to the next tick BOUNDARY, absolute, so a late wakeup does
+         * not push every later tick back by the same amount. */
+        ullNextNs = prvStartTimeNs + ( ullDue + 1U ) * portTICK_PERIOD_NS;
+        xNext.tv_sec = ( time_t ) ( ullNextNs / 1000000000ULL );
+        xNext.tv_nsec = ( long ) ( ullNextNs % 1000000000ULL );
+
+        while( clock_nanosleep( CLOCK_MONOTONIC, TIMER_ABSTIME, &xNext, NULL ) == EINTR )
+        {
+        }
     }
 
     return NULL;
@@ -471,10 +497,13 @@ static void * prvTimerTickHandler( void * arg )
  */
 void prvSetupTimerInterrupt( void )
 {
+    /* The base is set BEFORE the timer thread starts: it reads it at once. */
+    prvStartTimeNs = prvGetTimeNs();
+    __atomic_store_n( &ullTicksDue, 0U, __ATOMIC_RELEASE );
+    ullTicksDelivered = 0U;
+
     xTimerTickThreadShouldRun = true;
     pthread_create( &hTimerTickThread, NULL, prvTimerTickHandler, NULL );
-
-    prvStartTimeNs = prvGetTimeNs();
 }
 /*-----------------------------------------------------------*/
 
@@ -491,7 +520,22 @@ static void vPortSystemTickHandler( int sig )
 
         pxThreadToSuspend = prvGetThreadFromTask( xTaskGetCurrentTaskHandle() );
 
-        if( xTaskIncrementTick() != pdFALSE )
+        /* Deliver every tick that is due, not one per signal: see
+         * ullTicksDue. A switch is wanted if any increment asked for one. */
+        BaseType_t xSwitchRequired = pdFALSE;
+        const uint64_t ullDue = __atomic_load_n( &ullTicksDue, __ATOMIC_ACQUIRE );
+
+        while( ullTicksDelivered < ullDue )
+        {
+            if( xTaskIncrementTick() != pdFALSE )
+            {
+                xSwitchRequired = pdTRUE;
+            }
+
+            ullTicksDelivered++;
+        }
+
+        if( xSwitchRequired != pdFALSE )
         {
             /* Select Next Task. */
             vTaskSwitchContext();
